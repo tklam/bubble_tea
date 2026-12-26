@@ -11,9 +11,9 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-/** All drawing primitives. Meaning is carried by shape and number, never by colour alone. */
+/** All drawing primitives. Meaning is carried by shape as well as colour. */
 class Art {
-    enum class Icon { HOME, HELP, UNDO, BULB, EYE, CHECK, NEXT, REPLAY, SOUND, MUTED, UP }
+    enum class Icon { HOME, UNDO, BULB, CHECK, NEXT, SOUND, MUTED }
 
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -47,10 +47,8 @@ class Art {
 
     fun rgb(value: Int) = COLORS[(value - 1) % COLORS.size]
 
-    fun bubble(c: Canvas, x: Float, y: Float, r: Float, cell: Int, alpha: Int = 255) {
+    fun bubble(c: Canvas, x: Float, y: Float, r: Float, v: Int, alpha: Int = 255) {
         if (r <= 0f) return
-        if (cell and HIDDEN != 0) return lid(c, x, y, r)
-        val v = value(cell)
         val fill = rgb(v)
         disc(c, x, y, r * .97f, darker(fill), alpha)
         disc(c, x, y, r * .87f, fill, alpha)
@@ -77,25 +75,18 @@ class Art {
     fun star(c: Canvas, x: Float, y: Float, r: Float, lit: Boolean) {
         paint.color = if (lit) 0xFFF5A800.toInt() else 0xFFD5CBBD.toInt()
         path(c, star, x, y, r * 1.6f, paint)
-        if (lit) {
-            line.color = 0xFF8A5A00.toInt(); line.strokeWidth = .06f
-            path(c, star, x, y, r * 1.6f, line)
-        }
+        line.color = if (lit) 0xFF8A5A00.toInt() else 0xFFB5A999.toInt(); line.strokeWidth = .06f
+        path(c, star, x, y, r * 1.6f, line)
     }
 
     fun label(c: Canvas, s: String, x: Float, y: Float, size: Float, color: Int, alpha: Int = 255, align: Paint.Align = Paint.Align.CENTER) {
         text.textSize = size; text.color = color; text.alpha = alpha; text.textAlign = align
         c.drawText(s, x, y - (text.ascent() + text.descent()) / 2, text)
     }
-    fun width(s: String, size: Float): Float { text.textSize = size; return text.measureText(s) }
 
     fun card(c: Canvas, l: Float, t: Float, r: Float, b: Float, color: Int, round: Float) {
         rect.set(l, t, r, b); paint.color = color
         c.drawRoundRect(rect, round, round, paint)
-    }
-    fun frame(c: Canvas, l: Float, t: Float, r: Float, b: Float, color: Int, round: Float, w: Float) {
-        rect.set(l, t, r, b); line.color = color; line.strokeWidth = w
-        c.drawRoundRect(rect, round, round, line)
     }
     fun ring(c: Canvas, x: Float, y: Float, r: Float, color: Int, w: Float) {
         line.color = color; line.strokeWidth = w
@@ -150,14 +141,10 @@ class Art {
         val p = Path()
         when (icon) {
             Icon.HOME -> { p.moveTo(-1f, 0f); p.lineTo(0f, -.9f); p.lineTo(1f, 0f); p.moveTo(-.68f, 0f); p.lineTo(-.68f, .85f); p.lineTo(.68f, .85f); p.lineTo(.68f, 0f) }
-            Icon.HELP -> label(c, "?", 0f, 0f, 2.2f, color)
             Icon.UNDO -> { p.moveTo(-.45f, -.9f); p.lineTo(-.95f, -.35f); p.lineTo(-.4f, .15f); p.moveTo(-.9f, -.35f); p.lineTo(.2f, -.35f); p.arcTo(-.4f, -.35f, .9f, .85f, -90f, 180f, false); p.lineTo(-.4f, .85f) }
             Icon.BULB -> { p.addArc(-.65f, -1f, .65f, .3f, 130f, 280f); p.moveTo(-.4f, .18f); p.lineTo(-.3f, .5f); p.lineTo(.3f, .5f); p.lineTo(.4f, .18f); p.moveTo(-.22f, .9f); p.lineTo(.22f, .9f) }
-            Icon.EYE -> { p.moveTo(-1.05f, 0f); p.quadTo(0f, -1.15f, 1.05f, 0f); p.quadTo(0f, 1.15f, -1.05f, 0f); p.close(); c.drawCircle(0f, 0f, .3f, paint) }
             Icon.CHECK -> { p.moveTo(-.8f, .05f); p.lineTo(-.2f, .65f); p.lineTo(.85f, -.6f) }
             Icon.NEXT -> { p.moveTo(-.9f, 0f); p.lineTo(.85f, 0f); p.moveTo(.15f, -.7f); p.lineTo(.85f, 0f); p.lineTo(.15f, .7f) }
-            Icon.UP -> { p.moveTo(0f, .85f); p.lineTo(0f, -.8f); p.moveTo(-.65f, -.15f); p.lineTo(0f, -.8f); p.lineTo(.65f, -.15f) }
-            Icon.REPLAY -> { p.addArc(-.8f, -.8f, .8f, .8f, 0f, 285f); p.moveTo(-.15f, -.48f); p.lineTo(.35f, -.74f); p.lineTo(.02f, -1.2f) }
             Icon.SOUND, Icon.MUTED -> {
                 p.moveTo(-.95f, -.3f); p.lineTo(-.55f, -.3f); p.lineTo(-.05f, -.75f); p.lineTo(-.05f, .75f); p.lineTo(-.55f, .3f); p.lineTo(-.95f, .3f); p.close()
                 if (icon == Icon.SOUND) { p.addArc(-.3f, -.45f, .5f, .45f, -50f, 100f); p.addArc(-.5f, -.85f, 1f, .85f, -50f, 100f) }
@@ -166,32 +153,6 @@ class Art {
         }
         c.drawPath(p, line)
         c.restore()
-    }
-
-    /**
-     * Draws a picture sentence, centred. Tokens: "1".."5" colour, "_" lid, "?" unknown,
-     * "ok", "no", "to", "eye", "cup"; anything else is text, marked with ' when it is longer than a sign.
-     */
-    fun sentence(c: Canvas, words: String, cx: Float, cy: Float, r: Float, maxWidth: Float) {
-        val tokens = words.split(" ")
-        fun w(t: String) = if (t in SMALL) 1.3f else if (t[0] == '\'') 2.8f else 2.05f
-        val k = minOf(r, maxWidth / tokens.sumOf { w(it).toDouble() }.toFloat())
-        var x = cx - tokens.sumOf { w(it).toDouble() }.toFloat() * k / 2
-        for (t in tokens) {
-            val mid = x + w(t) * k / 2
-            when {
-                t == "_" -> lid(c, mid, cy, k)
-                t == "?" -> unknown(c, mid, cy, k)
-                t == "ok" -> icon(c, mid, cy, k * .75f, Icon.CHECK, GREEN)
-                t == "no" -> label(c, "×", mid, cy, k * 2.4f, 0xFFB3261E.toInt())
-                t == "to" -> icon(c, mid, cy, k * .6f, Icon.NEXT, INK)
-                t == "eye" -> icon(c, mid, cy, k * .8f, Icon.EYE, INK)
-                t == "cup" -> cup(c, mid, cy, k, .7f)
-                t[0].isDigit() -> bubble(c, mid, cy, k, t.toInt())
-                else -> label(c, t.removePrefix("'"), mid, cy, k * 1.5f, INK)
-            }
-            x += w(t) * k
-        }
     }
 
     fun unknown(c: Canvas, x: Float, y: Float, r: Float) {
@@ -212,6 +173,5 @@ class Art {
         val BROWN = 0xFF7A4A2B.toInt()
         /** Chosen to differ in lightness as well as hue, since ageing eyes blur blue and green. */
         private val COLORS = intArrayOf(0xFFD32F2F.toInt(), 0xFFFFC928.toInt(), 0xFF1565C0.toInt(), 0xFF43A047.toInt(), 0xFF35241D.toInt())
-        private val SMALL = setOf("+", "=", "to")
     }
 }

@@ -19,14 +19,10 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.tan
 
-/**
- * The whole interface. Aiming and shooting are separate: touching the board only moves the aim, which stays
- * put when the finger lifts, and the shot leaves when the launcher is tapped. Shaky hands cannot misfire,
- * and there is time to think.
- */
+/** The whole interface: touch or drag to aim, lift to shoot, slide down below the launcher to cancel. */
 @SuppressLint("ViewConstructor")
 class GameView(context: Context) : View(context) {
-    enum class Scene { HOME, PLAY, HELP, WIN }
+    enum class Scene { HOME, PLAY, WIN }
 
     val sound = Sound()
     var onSceneChanged: () -> Unit = {}
@@ -39,12 +35,10 @@ class GameView(context: Context) : View(context) {
         }
     var game: Game? = null
         private set
-    /** Steps for three stars; 0 until worked out in the background. */
-    var par = 0
-        private set
     var slot = 1
         private set
-    var angle = 90f
+    /** Direction being aimed, or null while no finger is aiming. */
+    var angle: Float? = null
         private set
 
     private val store = Store(context)
@@ -57,37 +51,35 @@ class GameView(context: Context) : View(context) {
     private var u = 1f
     private var ox = 0f
     private var topY = 0f
-    private var goalY = 0f
     private var fieldY = 0f
     private var trayY = 0f
 
     private class Flight(val shot: Shot, val before: State, val slot: Int, val start: Long) {
         val lengths = shot.path.zipWithNext { a, b -> hypot(b[0] - a[0], b[1] - a[1]) }
-        val flyMs = (lengths.sum() / 16f * 1000).toLong().coerceAtLeast(150)
-        val fallMs = if (shot.popped.isEmpty() && shot.trimmed.isEmpty()) 80L else 550L
+        val flyMs = (lengths.sum() / 22f * 1000).toLong().coerceAtLeast(150)
+        val fallMs = if (shot.popped.isEmpty() && shot.trimmed.isEmpty()) 60L else if (shot.next.done > before.done) 700L else 450L
+        val earned = shot.next.done > before.done
         var landed = false
     }
     private var flight: Flight? = null
-    private var rowsAt = -10_000L
-    private var wonAt = -10_000L
+    private var rowsAt = LONG_AGO
+    private var wonAt = LONG_AGO
+    private var touchedAt = 0L
+    /** The clock waits for the first touch, so studying a new board costs nothing. */
+    private var ticking = false
+    private var tickedAt = 0L
     private var wonStars = 0
-    private var hint: Engine.Move? = null
-    private var hintCell = -1
-    private var aiming = false
+    var hint: Engine.Move? = null
+        private set
     private var pressed: Button? = null
+    /** Recent aims with their times, to undo the twitch of a lifting finger. */
+    private val aims = ArrayList<Pair<Long, Float>>()
 
-    init {
-        sound.muted = store.muted
-        isHapticFeedbackEnabled = true
-    }
+    init { sound.muted = store.muted }
 
     val canGoBack get() = scene != Scene.HOME
     fun goBack() {
-        if (scene == Scene.HELP) scene = Scene.PLAY else goHome()
-    }
-    private fun goHome() {
-        flight = null
-        game = null
+        flight = null; game = null; angle = null
         scene = Scene.HOME
     }
 
@@ -111,73 +103,51 @@ class GameView(context: Context) : View(context) {
         if (width == 0 || height == 0) return
         val w = (width - padL - padR).toFloat()
         val h = (height - padT - padB).toFloat()
-        u = min(w / (COLS + .1f), h / (TOP_H + GOAL_H + FIELD_H + TRAY_H))
+        u = min(w / (COLS + .1f), h / (TOP_H + TIME_H + FIELD_H + TRAY_H))
         ox = padL + (w - COLS * u) / 2
-        val spare = h - (TOP_H + GOAL_H + FIELD_H + TRAY_H) * u
-        topY = padT + min(spare * .2f, u * .5f)
-        goalY = topY + TOP_H * u
-        fieldY = goalY + GOAL_H * u + min(spare * .2f, u * .3f)
-        trayY = min(height - padB - TRAY_H * u, fieldY + FIELD_H * u + spare * .4f)
+        val spare = h - (TOP_H + TIME_H + FIELD_H + TRAY_H) * u
+        topY = padT + spare * .3f
+        fieldY = topY + (TOP_H + TIME_H) * u + spare * .2f
+        trayY = fieldY + FIELD_H * u + spare * .25f
         invalidate()
     }
 
     private fun px(x: Float) = ox + x * u
     private fun py(y: Float) = fieldY + y * u
-    private fun trayX(s: Int) = px(4f + (s - 1) * 1.6f)
 
     /** Screen positions of the controls; also used by tests to touch what a player would. */
     fun launcher() = px(LAUNCH_X) to py(LAUNCH_Y)
-    fun trayCentre(s: Int) = trayX(s) to trayY + TRAY_H * u / 2
+    fun trayCentre(s: Int) = px(4f + (s - 1) * 1.6f) to trayY + TRAY_H * u / 2
+    fun playButton() = padL + (width - padL - padR) / 2f to padT + (height - padT - padB) * .73f
+    fun nextButton() = px(4f) to py(7.8f)
     fun aimPoint(a: Float): Pair<Float, Float> {
         val y = Engine.trace(game!!.state.cells, a).path[1][1]
         // Stay on the line of the shot: the centre of the landing cell can be a few degrees off it.
         val x = LAUNCH_X + (LAUNCH_Y - y) / tan(Math.toRadians(a.toDouble())).toFloat()
         return px(x) to py(y)
     }
-    fun playButton() = padL + (width - padL - padR) / 2f to padT + (height - padT - padB) * .72f
 
     // ---- Playing ------------------------------------------------------------------------------------------
 
     fun open() = begin(store.resume() ?: Game(Level(store.level)))
 
-    fun begin(g: Game) {
+    private fun begin(g: Game) {
         game = g
-        slot = 1; angle = 90f; hint = null; flight = null
-        par = 0
-        scene = if (g.level.introduces && g.moves.isEmpty()) Scene.HELP else Scene.PLAY
+        slot = 1; angle = null; hint = null; flight = null
+        ticking = g.elapsed > 0
+        touchedAt = now()
+        scene = Scene.PLAY
         demonstrate()
-        // Working out par plays the level through, which could stutter on a slow phone.
-        Thread {
-            val p = Engine.par(g.level)
-            post { if (game === g) { par = p; invalidate() } }
-        }.start()
     }
 
-    /** The very first shots are shown by a hand, free of charge. */
+    /** The first level is played along with a pointing hand; there are no instructions to read. */
     private fun demonstrate() {
-        val g = game ?: return
-        if (g.level.number == 1 && g.state.shots < 2 && !g.studying) showHint()
+        if (game?.level?.number == 1) showHint()
     }
 
     private fun showHint() {
         val g = game ?: return
-        hint = Engine.suggest(g.level, g.state).also { hintCell = Engine.trace(g.state.cells, it.angle).cell }
-    }
-
-    private fun askHint() {
-        val g = game ?: return
-        if (hint != null || g.studying || flight != null) return
-        g.helps++
-        showHint()
-        store.save(g)
-    }
-
-    private fun peek() {
-        val g = game ?: return
-        if (g.studying || flight != null) return
-        g.helps++
-        g.studying = true
-        store.save(g)
+        if (flight == null) hint = Engine.suggest(g.level, g.state)
     }
 
     private fun undo() {
@@ -194,37 +164,43 @@ class GameView(context: Context) : View(context) {
         sound.play(Sound.Tone.SELECT)
     }
 
-    private fun fire() {
+    private fun fire(a: Float) {
         val g = game ?: return
-        if (flight != null) return
-        if (g.studying) {
-            g.studying = false
-            demonstrate()
-            store.save(g)
-            return
-        }
+        if (flight != null || g.state.won(g.level)) return
         val before = g.state
-        val shot = g.shoot(slot, angle)
+        flight = Flight(g.shoot(slot, a), before, slot, now())
         hint = null
-        flight = Flight(shot, before, slot, now())
         if (g.state.won(g.level)) {
-            wonStars = Engine.stars(g.steps, if (par > 0) par else Int.MAX_VALUE)
+            wonStars = g.level.stars(g.elapsed)
             store.won(g.level.number, wonStars)
         } else store.save(g)
     }
 
+    /** Runs only while the player can act. Long gaps between frames, as after a phone call, are not counted. */
+    private fun tick(g: Game) {
+        val step = (now() - tickedAt).coerceIn(0, 200)
+        tickedAt = now()
+        if (ticking && scene == Scene.PLAY && flight == null && hint == null && g.level.timed) g.elapsed += step
+    }
+
     private fun advance() {
-        val f = flight ?: return
         val g = game ?: return
+        tick(g)
+        val f = flight
+        if (f == null) {
+            // Someone who is stuck gets help without having to ask for it.
+            if (scene == Scene.PLAY && hint == null && angle == null && now() - touchedAt > IDLE_MS) showHint()
+            return
+        }
         val t = now() - f.start
         if (t >= f.flyMs && !f.landed) {
             f.landed = true
-            val gained = f.shot.next.progress(g.level) > f.before.progress(g.level)
-            sound.play(if (gained) Sound.Tone.GOOD else if (f.shot.popped.isNotEmpty()) Sound.Tone.POP else Sound.Tone.LAND)
+            sound.play(if (f.earned) Sound.Tone.GOOD else if (f.shot.popped.isNotEmpty()) Sound.Tone.POP else Sound.Tone.LAND)
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         }
         if (t >= f.flyMs + f.fallMs) {
             flight = null
+            touchedAt = now()
             if (f.shot.rowsAdded > 0) rowsAt = now()
             if (g.state.won(g.level)) {
                 wonAt = now()
@@ -238,60 +214,61 @@ class GameView(context: Context) : View(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
+        touchedAt = now()
+        if (scene == Scene.PLAY) ticking = true
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 // Generous targets: the nearest button within reach wins.
                 pressed = buttons.filter { hypot(e.x - it.x, e.y - it.y) < it.r * 1.25f }
                     .minByOrNull { hypot(e.x - it.x, e.y - it.y) / it.r }
-                aiming = pressed == null && scene == Scene.PLAY && game?.studying == false &&
-                    e.y > fieldY - u * .3f && e.y < py(LAUNCH_Y - .5f)
-                if (aiming) aim(e.x, e.y)
+                aims.clear()
+                angle = null
+                val onBoard = e.y > fieldY && e.y < py(LAUNCH_Y - .3f)
+                if (pressed == null && scene == Scene.PLAY && flight == null && onBoard) aim(e)
             }
-            MotionEvent.ACTION_MOVE -> if (aiming) aim(e.x, e.y)
+            MotionEvent.ACTION_MOVE -> if (aims.isNotEmpty()) aim(e)
             MotionEvent.ACTION_UP -> {
                 val b = pressed
                 if (b != null && hypot(e.x - b.x, e.y - b.y) < b.r * 1.9f) {
                     performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     b.action()
                 }
-                pressed = null; aiming = false
+                if (angle != null) fire((aims.lastOrNull { e.eventTime - it.first >= 80 } ?: aims.first()).second)
+                endTouch()
             }
-            MotionEvent.ACTION_CANCEL -> { pressed = null; aiming = false }
+            MotionEvent.ACTION_CANCEL -> endTouch()
         }
         invalidate()
         return true
     }
 
-    private fun aim(x: Float, y: Float) {
-        val dy = py(LAUNCH_Y) - y
-        if (dy < u * .3f) return
-        var a = Math.toDegrees(atan2(dy, x - px(LAUNCH_X)).toDouble()).toFloat().coerceIn(MIN_ANGLE, MAX_ANGLE)
-        hint?.let { if (abs(a - it.angle) < 4f) a = it.angle }
+    private fun endTouch() { pressed = null; angle = null; aims.clear() }
+
+    private fun aim(e: MotionEvent) {
+        val dy = py(LAUNCH_Y) - e.y
+        if (dy < u * .1f) { angle = null; return }
+        var a = Math.toDegrees(atan2(dy, e.x - px(LAUNCH_X)).toDouble()).toFloat().coerceIn(MIN_ANGLE, MAX_ANGLE)
+        hint?.let { if (it.slot == slot && abs(a - it.angle) < 5f) a = it.angle }
         angle = a
+        aims += e.eventTime to a
     }
 
     // ---- Drawing ------------------------------------------------------------------------------------------
 
     private fun now() = SystemClock.uptimeMillis()
-    private fun button(x: Float, y: Float, r: Float, action: () -> Unit) { buttons += Button(x, y, r, action) }
     private fun iconButton(c: Canvas, x: Float, y: Float, r: Float, icon: Icon, color: Int, enabled: Boolean = true, action: () -> Unit) {
         art.button(c, x, y, r, icon, color, enabled)
-        if (enabled) button(x, y, r, action)
+        if (enabled) buttons += Button(x, y, r, action)
     }
 
     override fun onDraw(c: Canvas) {
         advance()
         buttons.clear()
         c.drawColor(CREAM)
-        if (scene == Scene.HOME) drawHome(c) else {
-            drawPlay(c)
-            if (scene != Scene.PLAY) buttons.clear()
-            if (scene == Scene.HELP) drawHelp(c)
-            if (scene == Scene.WIN) drawWin(c)
-        }
-        val moving = flight != null || now() - rowsAt < 500 || now() - wonAt < 1500
-        // The launcher and the pointing hand pulse gently, so redraw those at a slower rate.
-        if (moving) postInvalidateOnAnimation() else if (scene == Scene.PLAY || scene == Scene.HOME) postInvalidateDelayed(50)
+        if (scene == Scene.HOME) drawHome(c) else drawPlay(c)
+        if (scene == Scene.WIN) drawWin(c)
+        // The buttons and the pointing hand pulse gently, so redraw those at a slower rate.
+        if (flight != null || now() - rowsAt < 500 || now() - wonAt < 1500) postInvalidateOnAnimation() else postInvalidateDelayed(50)
     }
 
     private fun pulse() = (sin(now() / 260.0).toFloat() + 1) / 2
@@ -299,13 +276,12 @@ class GameView(context: Context) : View(context) {
     private fun drawHome(c: Canvas) {
         val h = (height - padT - padB).toFloat()
         val (x, playY) = playButton()
-        art.sentence(c, "1 2 3 4 5", x, padT + h * .1f, u * .7f, u * 7)
-        val cupY = padT + h * .37f
-        val r = min(u * 2.3f, h * .15f)
-        art.cup(c, x, cupY, r, .8f)
-        art.label(c, store.level.toString(), x, cupY + r * .25f, r * .62f, Art.INK)
-        art.star(c, x - u * .7f, padT + h * .575f, u * .5f, true)
-        art.label(c, store.stars.toString(), x, padT + h * .575f, u * .85f, Art.INK, align = Paint.Align.LEFT)
+        for (i in 1..4) art.bubble(c, x + (i - 2.5f) * u * 1.5f, padT + h * .1f, u * .7f, i)
+        val r = min(u * 2.5f, h * .16f)
+        art.cup(c, x, padT + h * .37f, r, .8f)
+        art.label(c, store.level.toString(), x, padT + h * .37f + r * .25f, r * .62f, Art.INK)
+        art.star(c, x - u * .6f, padT + h * .585f, u * .42f, true)
+        art.label(c, store.stars.toString(), x, padT + h * .585f, u * .8f, Art.INK, align = Paint.Align.LEFT)
         iconButton(c, x, playY, u * (1.4f + .05f * pulse()), Icon.NEXT, Art.GREEN) { open() }
         iconButton(c, x, height - padB - u * .95f, u * .7f, if (store.muted) Icon.MUTED else Icon.SOUND, Art.BROWN) {
             store.muted = !store.muted
@@ -317,87 +293,113 @@ class GameView(context: Context) : View(context) {
     private fun drawPlay(c: Canvas) {
         val g = game ?: return
         val f = flight
-        val shown = if (f != null) f.before else g.state
-        drawTop(c, g)
-        drawGoal(c, g, if (f != null && f.landed) f.shot.next else shown)
-
+        val shown = f?.before ?: g.state
+        drawOrder(c, g.level, shown)
+        if (g.level.timed) drawTime(c, g)
         art.card(c, px(0f) - u * .05f, fieldY, px(8f) + u * .05f, py(FIELD_H), 0xFFE6F2EC.toInt(), u * .3f)
         c.save()
         c.clipRect(px(0f) - u * .05f, fieldY, px(8f) + u * .05f, py(FIELD_H))
-        drawBoard(c, g, shown, f)
+        drawBoard(c, g.level, shown, f)
         c.restore()
-        drawLauncher(c, g, f)
+        if (f != null && f.landed && f.earned) drawCollected(c, g.level, f)
+        if (f == null) {
+            val (x, y) = launcher()
+            art.disc(c, x, y, u * .66f, Art.GREEN)
+            art.disc(c, x, y, u * .57f, 0xFFFFFFFF.toInt())
+            art.bubble(c, x, y, u * .5f, shown.tray[slot])
+        }
         drawTray(c, g, shown, f)
-        if (scene == Scene.PLAY && f == null) drawHint(c, g)
+        if (scene == Scene.PLAY && f == null && angle == null) drawHint(c)
     }
 
-    private fun drawTop(c: Canvas, g: Game) {
-        val y = topY + TOP_H * u / 2
-        iconButton(c, px(.72f), y, u * .6f, Icon.HOME, Art.BROWN) { goHome() }
-        iconButton(c, px(7.28f), y, u * .6f, Icon.HELP, Art.BROWN) { scene = Scene.HELP }
-        val stars = if (par == 0) 3 else Engine.stars(g.steps, par)
-        for (i in 0..2) art.star(c, px(2.35f + i * .85f), y, u * .4f, i < stars)
-        art.label(c, if (par == 0) "${g.steps}" else "${g.steps}/$par", px(5.45f), y, u * .68f, Art.INK)
+    /** Horizontal place of step [i] in the row of colours when step [now] is the current, wider one. */
+    private fun orderX(l: Level, i: Int, now: Int): Float {
+        fun w(k: Int) = if (k == now) 1.75f else .82f
+        val all = l.order.indices.sumOf { w(it).toDouble() }.toFloat()
+        return 4.72f - all / 2 + (0 until i).sumOf { w(it).toDouble() }.toFloat() + w(i) / 2
     }
+    private fun orderY() = topY + TOP_H * u / 2
+    private fun hidden(l: Level, s: State, i: Int) = l.riddle && i == l.order.size - 1 && i >= s.done && !s.revealed
 
-    private fun drawGoal(c: Canvas, g: Game, s: State) {
-        val l = g.level
-        val y = goalY + GOAL_H * u / 2
-        art.card(c, px(.1f), goalY + u * .06f, px(7.9f), goalY + (GOAL_H - .06f) * u, 0xFFFFFFFF.toInt(), u * .35f)
-        if (l.sequence) {
-            val n = l.pattern.size
-            val r = min(.5f, 7.5f / n / 2)
-            for (i in 0 until n) {
-                val x = px(4f + (i - (n - 1) / 2f) * r * 2)
-                val done = i < s.got[0]
-                if (i == s.got[0]) art.card(c, x - r * u, y - u * .6f, x + r * u, y + u * .6f, 0xFFFFD54F.toInt(), u * .2f)
-                if (!done && i >= n - l.unknown) art.unknown(c, x, y, r * u * .92f)
-                else art.bubble(c, x, y, r * u * .92f, l.pattern[i], if (done) 90 else 255)
-                if (done) art.icon(c, x, y, r * u * .6f, Icon.CHECK, Art.INK)
-            }
-            return
-        }
-        val kinds = (1..9).filter { l.order[it] > 0 }
-        kinds.forEachIndexed { i, v ->
-            val sum = l.sums?.get(v)
-            val x = px(4f + (i - (kinds.size - 1) / 2f) * if (sum == null) 2.5f else 3.8f)
-            val at = if (sum == null) x - u * .5f else x - u * 1.15f
-            val beside = if (sum == null) x + u * .5f else x + u * .6f
-            art.bubble(c, at, y, u * .52f, v)
-            val left = l.order[v] - s.got[v]
-            when {
-                left <= 0 -> art.icon(c, beside, y, u * .38f, Icon.CHECK, Art.GREEN)
-                sum == null -> art.label(c, left.toString(), beside, y, u * .85f, Art.INK)
-                else -> {
-                    // The sum stays as ordered; the badge counts up what has been collected.
-                    art.label(c, sum, beside, y, u * if (sum.length > 4) .66f else .8f, Art.INK)
-                    art.disc(c, at + u * .42f, y + u * .36f, u * .3f, Art.GREEN)
-                    art.label(c, s.got[v].toString(), at + u * .42f, y + u * .36f, u * .46f, 0xFFFFFFFF.toInt())
+    /** The one instruction in the game: the current colour is shown as the three touching bubbles to make. */
+    private fun drawOrder(c: Canvas, l: Level, s: State) {
+        val y = orderY()
+        iconButton(c, px(.72f), y, u * .62f, Icon.HOME, Art.BROWN) { goBack() }
+        art.card(c, px(1.5f), y - u * .93f, px(7.95f), y + u * .93f, 0xFFFFFFFF.toInt(), u * .4f)
+        for (i in l.order.indices) {
+            val x = px(orderX(l, i, s.done))
+            if (i == s.done) {
+                art.disc(c, x, y, u * .86f, GLOW)
+                art.disc(c, x, y, u * .78f, 0xFFFFF3D0.toInt())
+                for ((dx, dy) in TRIO) {
+                    if (hidden(l, s, i)) art.unknown(c, x + dx * u, y + dy * u, u * .36f)
+                    else art.bubble(c, x + dx * u, y + dy * u, u * .36f, l.order[i])
                 }
+            } else {
+                if (hidden(l, s, i)) art.unknown(c, x, y, u * .36f)
+                else art.bubble(c, x, y, u * .36f, l.order[i], if (i < s.done) 80 else 255)
+                if (i < s.done) art.icon(c, x, y, u * .24f, Icon.CHECK, Art.INK)
             }
         }
     }
 
-    private fun drawBoard(c: Canvas, g: Game, s: State, f: Flight?) {
+    /** Draining bar: a star is lost when the bar shrinks past it. The first star stays whatever happens. */
+    private fun drawTime(c: Canvas, g: Game) {
+        val y = fieldY - TIME_H * u * .5f
+        val left = (1 - g.elapsed / g.level.bonusMs.toFloat()).coerceIn(0f, 1f)
+        val a = px(1.3f); val b = px(7.7f)
+        art.card(c, a, y - u * .14f, b, y + u * .14f, 0xFFE3D8C8.toInt(), u * .14f)
+        if (left > 0) art.card(c, a, y - u * .14f, a + maxOf(u * .28f, (b - a) * left), y + u * .14f, 0xFF4E9A8A.toInt(), u * .14f)
+        val stars = g.level.stars(g.elapsed)
+        art.star(c, px(.5f), y, u * .32f, true)
+        art.star(c, a, y, u * .32f, stars >= 2)
+        art.star(c, (a + b) / 2, y, u * .32f, stars >= 3)
+    }
+
+    /** Bubbles that earned a step fly up into the row, showing what the shot was for. */
+    private fun drawCollected(c: Canvas, l: Level, f: Flight) {
+        val t = ((now() - f.start - f.flyMs) / f.fallMs.toFloat()).coerceIn(0f, 1f)
+        val k = t * t * (3 - 2 * t)
+        val tx = px(orderX(l, f.before.done, f.before.done)); val ty = orderY()
+        for (i in f.shot.popped) {
+            val x = px(cellX(i)); val y = py(cellY(i))
+            art.bubble(c, x + (tx - x) * k, y + (ty - y) * k, u * (.5f - .14f * k), f.shot.value)
+        }
+    }
+
+    private fun drawBoard(c: Canvas, l: Level, s: State, f: Flight?) {
         val r = u * .5f
         val landed = f != null && f.landed
         val cells = if (landed) f!!.shot.landed else s.cells
-        val slide = if (f == null) (1 - (now() - rowsAt) / 450f).coerceIn(0f, 1f) * -2 * ROW_H else 0f
+        val slide = if (f == null) (1 - (now() - rowsAt) / 400f).coerceIn(0f, 1f) * -2 * ROW_H else 0f
         val fall = if (landed) ((now() - f!!.start - f.flyMs) / f.fallMs.toFloat()).coerceIn(0f, 1f) else 0f
 
-        if (f == null && !g.studying && scene == Scene.PLAY) drawAim(c, s, angle, r, value(s.tray[slot]))
+        // A soft glow behind the wanted colour ties the row above to the board, unless that would solve the riddle.
+        if (f == null && s.done < l.order.size && !hidden(l, s, s.done)) for (i in cells.indices)
+            if (cells[i] and HIDDEN == 0 && value(cells[i]) == l.order[s.done]) art.disc(c, px(cellX(i)), py(cellY(i) + slide), r * (1.14f + .1f * pulse()), GLOW)
+        val peeking = if (f == null) peekingLid(cells) else -1
+        angle?.let { drawAim(c, s, it, r) }
         for (i in cells.indices) {
             if (cells[i] == 0) continue
             val x = px(cellX(i)); val y = py(cellY(i) + slide)
-            val cell = if (g.studying) value(cells[i]) else cells[i]
             when {
+                landed && f!!.earned && i in f.shot.popped -> Unit
                 landed && i in f!!.shot.popped -> {
-                    art.bubble(c, x, y, r * (1 + fall * .35f), value(cell), (255 * (1 - fall)).toInt())
+                    art.bubble(c, x, y, r * (1 + fall * .35f), value(cells[i]), (255 * (1 - fall)).toInt())
                     art.ring(c, x, y, r * (1 + fall * .6f), (0x00FFFFFF and Art.INK) or ((160 * (1 - fall)).toInt() shl 24), u * .05f)
                 }
-                landed && (i in f!!.shot.dropped || i in f.shot.trimmed) ->
-                    art.bubble(c, x, y + fall * fall * u * 9, r, value(cell))
-                else -> art.bubble(c, x, y, r, cell)
+                landed && (i in f!!.shot.dropped || i in f.shot.trimmed) -> art.bubble(c, x, y + fall * fall * u * 9, r, value(cells[i]))
+                cells[i] and HIDDEN != 0 -> {
+                    // Just after the first shot the lids close over their bubbles.
+                    val closing = landed && s.cells[i] and MARKED != 0
+                    val open = if (closing) 1 - fall else if (i == peeking) peekAmount() else 0f
+                    if (open > 0) art.bubble(c, x, y, r, value(cells[i]))
+                    art.lid(c, x + r * .55f * open, y + r * .55f * open, r * (1 - .55f * open))
+                }
+                else -> {
+                    art.bubble(c, x, y, r, value(cells[i]))
+                    if (cells[i] and MARKED != 0) art.lid(c, x + r * .55f, y + r * .55f, r * (.42f + .08f * pulse()))
+                }
             }
         }
         if (f != null && !landed) {
@@ -410,106 +412,81 @@ class GameView(context: Context) : View(context) {
         }
     }
 
-    private fun drawAim(c: Canvas, s: State, a: Float, r: Float, v: Int) {
+    /** The lids take turns to lift for a moment, as a reminder: one every [PEEK_EVERY_MS]. */
+    fun peekingLid(cells: IntArray): Int {
+        val lids = cells.indices.filter { cells[it] and HIDDEN != 0 }
+        return if (lids.isEmpty()) -1 else lids[(now() / PEEK_EVERY_MS % lids.size).toInt()]
+    }
+
+    /** How far the lifting lid is open, 0 to 1: closed for most of the turn, then up, a pause, and down. */
+    private fun peekAmount(): Float {
+        val t = now() % PEEK_EVERY_MS - (PEEK_EVERY_MS - PEEK_MS)
+        return min(t / 250f, (PEEK_MS - t) / 250f).coerceIn(0f, 1f)
+    }
+
+    private fun drawAim(c: Canvas, s: State, a: Float, r: Float) {
         val t = Engine.trace(s.cells, a)
         val p = Path()
         t.path.forEachIndexed { i, q -> if (i == 0) p.moveTo(px(q[0]), py(q[1])) else p.lineTo(px(q[0]), py(q[1])) }
         art.guide(c, p, u, 0xFF6D8579.toInt())
-        art.bubble(c, px(cellX(t.cell)), py(cellY(t.cell)), r, v, 130)
+        art.bubble(c, px(cellX(t.cell)), py(cellY(t.cell)), r, s.tray[slot], 130)
         art.ring(c, px(cellX(t.cell)), py(cellY(t.cell)), r * .95f, Art.INK, u * .06f)
-    }
-
-    private fun drawLauncher(c: Canvas, g: Game, f: Flight?) {
-        val x = px(LAUNCH_X); val y = py(LAUNCH_Y)
-        if (g.studying) {
-            // Lids stay off until the player is ready: no countdown.
-            iconButton(c, x, y, u * (.72f + .06f * pulse()), Icon.CHECK, Art.GREEN) { fire() }
-            return
-        }
-        if (f == null) {
-            art.disc(c, x, y, u * (.68f + .06f * pulse()), Art.GREEN)
-            art.disc(c, x, y, u * .58f, 0xFFFFFFFF.toInt())
-            art.bubble(c, x, y, u * .5f, g.state.tray[slot])
-            if (g.level.lids > 0) iconButton(c, px(.95f), y, u * .6f, Icon.EYE, Art.PINK) { peek() }
-            for (side in intArrayOf(-1, 1)) art.icon(c, x + side * u * 1.05f, y, u * .24f, Icon.UP, Art.GREEN)
-            button(x, y, u * .95f) { fire() }
-        }
     }
 
     private fun drawTray(c: Canvas, g: Game, s: State, f: Flight?) {
         val y = trayY + TRAY_H * u / 2
         iconButton(c, px(.72f), y, u * .62f, Icon.UNDO, Art.BLUE, f == null && g.canUndo) { undo() }
-        iconButton(c, px(7.28f), y, u * .62f, Icon.BULB, Art.PINK, f == null && !g.studying && hint == null) { askHint() }
+        iconButton(c, px(7.28f), y, u * .62f, Icon.BULB, Art.PINK, f == null && hint == null) { showHint() }
         for (i in 0..2) {
-            val x = trayX(i)
-            val chosen = i == slot
-            art.disc(c, x, y, u * .72f, if (chosen) Art.GREEN else 0xFFD9CDBB.toInt())
+            val x = trayCentre(i).first
+            art.disc(c, x, y, u * .72f, if (i == slot) Art.GREEN else 0xFFD9CDBB.toInt())
             art.disc(c, x, y, u * .61f, 0xFFFFFFFF.toInt())
             if (f == null || i != f.slot) art.bubble(c, x, y, u * .54f, s.tray[i])
-            if (!g.studying) button(x, y, u * .72f) { select(i) }
+            buttons += Button(x, y, u * .72f) { select(i) }
         }
     }
 
-    /** Leads through a move one touch at a time: which bubble, where to aim, then shoot. */
-    private fun drawHint(c: Canvas, g: Game) {
-        val lift = u * .18f * pulse()
-        val (lx, ly) = launcher()
-        if (g.studying) {
-            if (g.level.introduces) art.hand(c, lx + u * .15f, ly + u * .1f + lift, u * 1.05f)
-            return
-        }
+    /** Points at the bubble to pick, then at the place to touch. */
+    private fun drawHint(c: Canvas) {
         val h = hint ?: return
+        val lift = u * .18f * pulse()
         if (slot != h.slot) {
             val (x, y) = trayCentre(h.slot)
             art.hand(c, x, y - u * .25f - lift, u * 1.05f, fromAbove = true)
-        } else if (Engine.trace(g.state.cells, angle).cell != hintCell) {
+        } else {
             val (x, y) = aimPoint(h.angle)
             art.ring(c, x, y, u * (.45f + .1f * pulse()), Art.PINK, u * .1f)
             art.hand(c, x, y + lift, u * 1.05f)
-        } else art.hand(c, lx + u * .15f, ly + u * .1f + lift, u * 1.05f)
-    }
-
-    private fun dim(c: Canvas, top: Float, bottom: Float) {
-        c.drawColor(0x99000000.toInt())
-        art.card(c, px(.3f), top, px(7.7f), bottom, CREAM, u * .5f)
-    }
-
-    private fun drawHelp(c: Canvas) {
-        val g = game ?: return
-        val l = g.level
-        val rows = ArrayList<String>()
-        rows += "1 + 1 1 to ok"
-        if (!l.sequence && l.sums == null && l.lids == 0) { rows += "1 + 1 3 to no"; rows += "1 1 1 to cup" }
-        if (l.sums != null) rows += "'2+1 = 2 2 2"
-        if (l.sequence) rows += "1 1 1 to 2 2 2"
-        if (l.unknown > 0) rows += "1 2 1 ? to 2 ok"
-        if (l.lids > 0) { rows += "eye 1 1 3 to _ _ _"; rows += "1 + _ _ to ok" }
-        val top = py(-.2f)
-        val step = 1.75f
-        dim(c, top, top + (rows.size * step + 2.6f) * u)
-        rows.forEachIndexed { i, s -> art.sentence(c, s, px(4f), top + (1.3f + i * step) * u, u * .66f, u * 6.6f) }
-        iconButton(c, px(4f), top + (rows.size * step + 1.4f) * u, u * .85f, Icon.CHECK, Art.GREEN) { scene = Scene.PLAY }
+        }
     }
 
     private fun drawWin(c: Canvas) {
-        val g = game ?: return
+        buttons.clear()
         val t = (now() - wonAt) / 1000f
-        val top = py(.3f)
-        dim(c, top, top + 9.2f * u)
-        art.cup(c, px(4f), top + 2.3f * u, u * 1.5f, (t / .8f).coerceIn(0f, 1f))
+        c.drawColor(0x99000000.toInt())
+        art.card(c, px(.8f), py(1f), px(7.2f), py(9.5f), CREAM, u * .5f)
+        art.cup(c, px(4f), py(3f), u * 1.4f, (t / .8f).coerceIn(0f, 1f))
         for (i in 0..2) {
+            val x = px(2.3f + i * 1.7f)
             val grow = ((t - .4f - i * .25f) / .25f).coerceIn(0f, 1f)
-            art.star(c, px(2f + i * 2), top + 5.2f * u, u * .85f, false)
-            if (i < wonStars && grow > 0) art.star(c, px(2f + i * 2), top + 5.2f * u, u * .85f * grow, true)
+            art.star(c, x, py(5.4f), u * .7f, false)
+            if (i < wonStars && grow > 0) art.star(c, x, py(5.4f), u * .7f * grow, true)
         }
-        iconButton(c, px(2.1f), top + 7.7f * u, u * .8f, Icon.REPLAY, Art.BLUE) { begin(Game(Level(g.level.number))) }
-        iconButton(c, px(5.3f), top + 7.6f * u, u * 1.05f, Icon.NEXT, Art.GREEN) { begin(Game(Level(g.level.number + 1))) }
+        val (x, y) = nextButton()
+        iconButton(c, x, y, u * (1.25f + .05f * pulse()), Icon.NEXT, Art.GREEN) { begin(Game(Level(game!!.level.number + 1))) }
     }
 
     private companion object {
-        const val TOP_H = 1.4f
-        const val GOAL_H = 1.4f
+        val GLOW = 0xFFFFA000.toInt()
+        /** Three touching bubbles of radius .36, relative to their middle. */
+        val TRIO = listOf(0f to -.4f, -.36f to .22f, .36f to .22f)
+        const val TOP_H = 2f
+        const val TIME_H = .75f
         const val TRAY_H = 1.6f
+        const val IDLE_MS = 12_000L
+        const val PEEK_EVERY_MS = 4_000L
+        const val PEEK_MS = 1_400L
+        const val LONG_AGO = -10_000L
         const val CREAM = 0xFFFFF6E6.toInt()
     }
 }

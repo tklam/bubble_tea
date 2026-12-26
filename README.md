@@ -1,23 +1,24 @@
 # Bubble Tea
 
-One Android bubble shooter for older players. Wordless, endless levels, no timer, no game over, no ads,
+One Android bubble shooter for older players. Wordless, endless levels, no game over, no ads,
 no permissions, no network.
 
-The rule never changes: three or more touching bubbles of a colour pop, and each level is a drink order to fill.
-The exercises are part of that one game and arrive one at a time:
+Pop three or more touching bubbles of the current colour in the row at the top, then the next colour, until the
+row is done. That is the only rule. The thinking is in picking one of three bubbles, setting up the next colour,
+and, on every other level from 11, working out the "?" that ends a repeating pattern (one wrong guess reveals it).
 
-| From level | Exercise | In the game |
-|---|---|---|
-| 1 | planning | choose among three bubbles and fill the order in few shots |
-| 3 | memory | study the board, then some bubbles get lids |
-| 4 | sequences | pop the colours in the order shown |
-| 5 | arithmetic | amounts are written as sums, such as 2+5 |
-| 7 | reasoning | work out the "?" that ends the sequence |
+The game shows its rule instead of explaining it: the current colour appears as three touching bubbles, matching
+bubbles on the board glow, and popped ones fly up into the row.
 
-From level 8 they alternate and combine, at most two of memory, sequence and arithmetic at once.
+Every fourth level from 8 trains memory: a few bubbles with a "?" badge get lids once the first shot is fired. Two of
+them are always the second colour in the row. A shot that touches a lid opens it,
+and every 4 seconds one lid lifts for a moment as a reminder.
 
-Pick a bubble, touch the board to aim, tap the launcher to shoot. Undo is free; a hint (bulb) or another look
-under the lids (eye) costs one step. Steps only affect the stars.
+From level 2 a bar drains while playing. Finishing sooner earns up to three stars, but one is always earned and
+time never ends a level. The clock waits for the first touch and pauses during shots, hints and absences.
+
+Pick a bubble, touch the board to aim, lift to shoot; slide down to cancel. Undo and hints are free, and a hand
+points the way in level 1 and whenever the player has been stuck for 12 seconds.
 
 ## Build
 

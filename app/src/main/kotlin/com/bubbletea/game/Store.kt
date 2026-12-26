@@ -11,34 +11,28 @@ class Store(context: Context) {
         set(v) = prefs.edit().putBoolean("muted", v).apply()
 
     val level get() = prefs.getInt("level", 1)
-    val stars get() = prefs.getInt("stars", 0)
 
-    fun won(number: Int, earned: Int) {
-        val best = prefs.getInt("best_$number", 0)
-        prefs.edit()
-            .putInt("level", maxOf(level, number + 1))
-            .putInt("best_$number", maxOf(best, earned))
-            .putInt("stars", stars + maxOf(0, earned - best))
-            .remove("save").apply()
-    }
+    val stars get() = prefs.getInt("total_stars", 0)
+
+    fun won(number: Int, earned: Int) = prefs.edit().putInt("level", maxOf(level, number + 1))
+        .putInt("total_stars", stars + earned).remove("save").apply()
 
     /** A game is saved as its list of shots and replayed on return, as the rules are deterministic. */
     fun save(game: Game) {
         val shots = game.moves.joinToString(",") { "${it.slot}:${it.angle}" }
-        prefs.edit().putString("save", "$VERSION;${game.level.number};${game.helps};${game.studying};$shots").apply()
+        prefs.edit().putString("save", "$VERSION;${game.level.number};${game.elapsed};$shots").apply()
     }
 
     fun resume(): Game? {
         val part = prefs.getString("save", null)?.split(";") ?: return null
-        if (part.size != 5 || part[0] != VERSION) return null
+        if (part.size != 4 || part[0] != VERSION) return null
         return try {
             val game = Game(Level(part[1].toInt()))
-            if (part[4].isNotEmpty()) part[4].split(",").forEach {
+            if (part[3].isNotEmpty()) part[3].split(",").forEach {
                 val (slot, angle) = it.split(":")
                 game.shoot(slot.toInt(), angle.toFloat())
             }
-            game.helps = part[2].toInt()
-            game.studying = part[3].toBoolean()
+            game.elapsed = part[2].toLong()
             game.takeUnless { it.state.won(it.level) }
         } catch (_: RuntimeException) {
             null
@@ -47,7 +41,7 @@ class Store(context: Context) {
 
     private companion object {
         /** Change this whenever the rules or level generation change, so old saves are dropped. */
-        const val VERSION = "2"
+        const val VERSION = "5"
     }
 }
 
@@ -57,11 +51,9 @@ class Game(val level: Level) {
         private set
     val moves = ArrayList<Engine.Move>()
     private val history = ArrayList<State>()
-    /** Hints and extra looks each count as one step. */
-    var helps = 0
-    /** The lids are off while the player studies the board, for as long as they like. */
-    var studying = level.lids > 0
-    val steps get() = state.shots + helps
+
+    /** Playing time in milliseconds, for the bonus stars. */
+    var elapsed = 0L
 
     fun shoot(slot: Int, angle: Float): Shot {
         val shot = Engine.shoot(level, state, slot, angle)

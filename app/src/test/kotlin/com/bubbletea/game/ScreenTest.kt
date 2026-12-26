@@ -50,16 +50,10 @@ class ScreenTest {
         }
         draw()
     }
-    private fun awaitPar() {
-        val end = System.currentTimeMillis() + 20_000
-        while (view.par == 0 && System.currentTimeMillis() < end) { Thread.sleep(10); pass(1) }
-        assertTrue(view.par > 0)
-    }
-    private fun closeHelp() { assertEquals(GameView.Scene.HELP, view.scene); view.goBack(); draw() }
     private fun play(m: Engine.Move) {
-        tap(view.trayCentre(m.slot)); tap(view.aimPoint(m.angle))
-        assertEquals(m.slot, view.slot); assertEquals(m.angle, view.angle, 1f)
-        tap(view.launcher())
+        tap(view.trayCentre(m.slot))
+        assertEquals(m.slot, view.slot)
+        tap(view.aimPoint(m.angle))
     }
     private fun finish() {
         while (view.scene == GameView.Scene.PLAY) {
@@ -70,45 +64,89 @@ class ScreenTest {
         assertEquals(GameView.Scene.WIN, view.scene)
     }
 
-    private fun level(n: Int, help: Boolean) {
+    private fun level(n: Int) {
         launch()
         if (n > 1) Store(view.context).won(n - 1, 3)
         draw(); shot("$n-0home")
-        tap(view.playButton()); awaitPar()
+        tap(view.playButton())
         assertEquals(n, view.game!!.level.number)
-        if (help) { shot("$n-1help"); closeHelp() }
-        shot("$n-2start")
+        shot("$n-1start")
         val g = view.game!!
-        if (g.level.lids > 0) { assertTrue(g.studying); tap(view.launcher()); assertFalse(g.studying); pass(500); shot("$n-3lids") }
-        repeat(2) { play(Engine.suggest(g.level, g.state)); pass(1500); pass(1500) }
-        shot("$n-4played")
-        finish(); pass(2000); shot("$n-5win")
+        play(Engine.suggest(g.level, g.state))
+        assertEquals("lifting the finger shoots", 1, g.state.shots)
+        pass(800); shot("$n-2pop"); pass(1500); pass(1500); shot("$n-2played")
+        finish(); pass(2000); shot("$n-3win")
         assertEquals(n + 1, Store(view.context).level)
+        tap(view.launcher().let { it.first to view.nextButton().second })
+        assertEquals(n + 1, view.game!!.level.number)
     }
 
-    @Test fun level1Planning() = level(1, true)
-    @Test fun level3Lids() = level(3, true)
-    @Test fun level4Sequence() = level(4, true)
-    @Test fun level5Sums() = level(5, true)
-    @Test fun level7Unknown() = level(7, true)
-    @Test fun level25SequenceWithLids() = level(25, false)
-    @Test fun level30SumsWithLids() = level(30, false)
+    @Test fun level1() = level(1)
+    @Test fun level11Riddle() = level(11)
+    @Test fun level8Lids() = level(8)
+    @Test fun level24Lids() = level(24)
+    @Test fun level31() = level(31)
 
-    @Test fun touchingTheBoardNeverShoots() {
-        launch(); tap(view.playButton()); closeHelp()
-        repeat(5) { tap(view.aimPoint(30f + it * 25)) }
+    private fun frames(ms: Long) = repeat((ms / 100).toInt()) { pass(100) }
+
+    @Test fun timeOnlyCostsStars() {
+        launch(); Store(view.context).won(3, 3); draw(); tap(view.playButton())
+        val g = view.game!!
+        frames(5_000)
+        assertEquals("waits for the first touch", 0, g.elapsed)
+        tap(view.trayCentre(0)); frames(5_000)
+        assertEquals(5_000f, g.elapsed.toFloat(), 300f)
+        val before = g.elapsed
+        pass(600_000)
+        assertTrue("a long absence is not counted", g.elapsed - before < 60_000)
+        g.elapsed = g.level.bonusMs * 3 / 4; draw(); shot("timer-half")
+        g.elapsed = g.level.bonusMs * 5; draw(); shot("timer-out")
+        assertEquals(GameView.Scene.PLAY, view.scene)
+        val stars = Store(view.context).stars
+        finish(); pass(2000); shot("timer-win")
+        assertEquals(stars + 1, Store(view.context).stars)
+    }
+
+    @Test fun lidsTakeTurnsToLift() {
+        launch(); Store(view.context).won(7, 3); draw(); tap(view.playButton())
+        val g = view.game!!
+        play(Engine.suggest(g.level, g.state)); pass(1500); pass(1500)
+        val lids = g.state.cells.indices.filter { g.state.cells[it] and HIDDEN != 0 }
+        assertTrue(lids.size >= 2)
+        val seen = lids.map { pass(4_000); view.peekingLid(g.state.cells) }
+        assertEquals(lids.toSet(), seen.toSet())
+        // Line up with the closed and the open part of a turn.
+        pass(4_000 - SystemClock.uptimeMillis() % 4_000 + 1_000); shot("lids-closed")
+        pass(2_300); shot("lids-peek")
+    }
+
+    @Test fun handAppearsWhenStuck() {
+        launch(); Store(view.context).won(3, 3); draw(); tap(view.playButton())
+        assertNull(view.hint)
+        pass(13_000)
+        assertNotNull(view.hint)
+        shot("stuck")
+    }
+
+    @Test fun slidingDownCancelsTheShot() {
+        launch(); tap(view.playButton())
+        val (x, y) = view.aimPoint(70f)
+        val t = SystemClock.uptimeMillis()
+        fun send(action: Int, py: Float) { MotionEvent.obtain(t, t, action, x, py, 0).let { view.dispatchTouchEvent(it); it.recycle() } }
+        send(MotionEvent.ACTION_DOWN, y); shot("aiming"); assertNotNull(view.angle)
+        send(MotionEvent.ACTION_MOVE, view.trayCentre(1).second); assertNull(view.angle)
+        send(MotionEvent.ACTION_UP, view.trayCentre(1).second)
         assertEquals(0, view.game!!.state.shots)
     }
 
     @Test fun undoAndLeavingKeepTheGame() {
-        val activity = launch(); tap(view.playButton()); closeHelp()
+        val activity = launch(); Store(view.context).won(3, 3); tap(view.playButton())
         play(Engine.Move(0, 60f)); pass(2000); pass(2000)
         play(Engine.Move(2, 120f)); pass(2000); pass(2000)
         val cells = view.game!!.state.cells.copyOf()
         @Suppress("DEPRECATION") activity.onBackPressed()
         assertEquals(GameView.Scene.HOME, view.scene)
         launch(); tap(view.playButton())
-        assertEquals(GameView.Scene.PLAY, view.scene)
         assertArrayEquals(cells, view.game!!.state.cells)
         view.game!!.undo()
         assertEquals(1, view.game!!.state.shots)
@@ -116,8 +154,7 @@ class ScreenTest {
 
     @Test fun fitsSmallAndLargeScreens() {
         for ((w, h) in listOf(720 to 1280, 1600 to 2560)) {
-            launch(w, h); shot("home-$w"); tap(view.playButton()); if (view.canGoBack && view.scene == GameView.Scene.HELP) closeHelp()
-            awaitPar(); shot("play-$w"); view.goBack()
+            launch(w, h); shot("home-$w"); tap(view.playButton()); shot("play-$w"); view.goBack()
         }
     }
 }
